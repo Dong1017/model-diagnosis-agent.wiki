@@ -2,7 +2,7 @@
 
 Welcome to the model-diagnosis-agent wiki!
 
-## Roadmap（Skills → Agents）
+## Roadmap draft（Skills → Agents）
 
 > 目标：先验证单点技能可行性，再系统化沉淀文档与共用能力，最终形成可自主理解意图并编排技能的 Agent 体系。
 
