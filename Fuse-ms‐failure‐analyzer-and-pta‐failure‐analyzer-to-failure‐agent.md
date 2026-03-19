@@ -2,10 +2,11 @@
 - model-diagnosis-agent/skills/ms-failure-analyzer + pta-failure-analyzer
 - mindspore-skills/skills/failure-agent (branch refactor-arch-1.0)
 
-## Failure-Agent 改造规划（去重版）
+<proposed_plan>
+## Failure-Agent 改造规划（去重版，含最终规范复核）
 
 ### Summary
-重写 [failure-agent/SKILL.md](/d:/codex_workspace/mindspore-skills/skills/failure-agent/SKILL.md)，按 [ms-skills-update-plan.md](/d:/codex_workspace/ms-cli/docs/ms-skills-update-plan.md#L190C1) 的 `B1.2 failure-agent` 要求，把现有统一版 `failure-agent` 打磨成一个真正可用的 MindSpore + `torch_npu` 双栈故障诊断 skill。重点是三件事：让 `Recommended use` 变成明确动作、给 Factory 留出清晰入口、把行为底线和 workflow 分开表达，避免 `Golden Rules` 与流程重复。
+重写 [failure-agent/SKILL.md](/d:/codex_workspace/mindspore-skills/skills/failure-agent/SKILL.md)，按 [ms-skills-update-plan.md](/d:/codex_workspace/ms-cli/docs/ms-skills-update-plan.md#L190C1) 的 `B1.2 failure-agent` 要求，把现有统一版 `failure-agent` 打磨成一个真正可用的 MindSpore + `torch_npu` 双栈故障诊断 skill。重点是四件事：让 `Recommended use` 变成明确动作、给 Factory 留出清晰入口、把行为底线和 workflow 分开表达、最后按 `ms-skills-update-plan.md` 做一遍规范复核。
 
 ### Golden Rules
 - Collect evidence before diagnosis.
@@ -20,11 +21,11 @@
   3. `Stage 2: Knowledge Lookup First`
   4. `Stage 3: Layered Diagnosis`
   5. `Stage 4: Fix, Verify, and Report Candidate`
-- `Stage 0` 负责事实收集，不做推断：
+- `Stage 0` 只做事实收集和栈识别：
   - 收集失败症状、完整日志、命令、最近变更、版本、后端、分布式信息
   - 明确识别 `stack` 为 `ms` 或 `pta`
   - 明确识别 `platform` 为 `ascend` / `gpu` / `cpu`
-- `Stage 1` 专门承接 `B1.2 Recommended use` 的 4 类场景，把场景转成动作：
+- `Stage 1` 把 `B1.2 Recommended use` 的 4 类场景转成明确动作：
   - `training crash`
     - 采集 step/epoch、单卡或多卡、最近配置变化、是否与 batch/model size 相关
     - 先区分 crash / hang / OOM / device abort
@@ -40,7 +41,7 @@
 - `Stage 2` 专门负责知识检索，并显式预留 Factory 接口：
   - 有 Factory tooling 时：先查 `known_failure`，无命中再查 `operator`
   - 无 Factory tooling 时：先查本地 `failure-showcase`，再查 topic references
-  - 这一阶段只负责“找已有知识”，不直接跳过验证闭环
+  - 这一阶段只负责“找已有知识”，不跳过验证闭环
 - `Stage 3` 统一分层诊断模型：
   - `ms`: Platform -> Scripts -> MindSpore Framework -> Backend
   - `pta`: Platform -> Scripts -> torch_npu Framework -> CANN
@@ -52,7 +53,7 @@
   - 用户确认后，若为新问题，再输出 `report` candidate
 
 ### Factory And References
-- 在 `SKILL.md` 中单独加入一小节，例如 `Factory Integration`，只写接入规则，不重复 workflow：
+- 在 `SKILL.md` 中单独加入 `Factory Integration` 小节：
   - `known_failure` 是首选知识入口
   - `operator` 是 second-pass 查询入口
   - novel failure 仅输出 `report` candidate
@@ -65,7 +66,7 @@
   - `backend-diagnosis.md` 处理 backend、日志、通信问题
 - 不在本轮计划里大规模重写 reference 正文，只要求 `SKILL.md` 明确什么时候查哪份文档。
 
-### Test Plan
+### Test And Compliance Plan
 - 更新 [test_skill_structure.py](/d:/codex_workspace/mindspore-skills/skills/failure-agent/tests/test_skill_structure.py)，断言：
   - `Golden Rules` 章节存在，且只有精简的行为规则
   - 新的 5 个主阶段存在
@@ -85,9 +86,14 @@
   - HCCL/NCCL communication issue
   - missing operator / unsupported path
   - novel failure -> `report` candidate
+- 最后新增一条规范复核：
+  - 以 [ms-skills-update-plan.md](/d:/codex_workspace/ms-cli/docs/ms-skills-update-plan.md#L190C1) 的 `B1.2 failure-agent` 为 checklist
+  - 逐项核对 `Purpose`、`Recommended use`、`SKILL.md guidance` 六项要求是否都在 `failure-agent` 中有明确落点
+  - 将这次复核落成一个独立测试或明确断言集合，避免后续改动再次偏离 B1.2
 
 ### Assumptions
 - `failure-agent` 继续作为唯一融合目标，不再规划双 skill 长期并存。
 - 本轮优先重写 `SKILL.md` 行为和测试，不先做大规模 reference 合并。
 - Factory query tooling 是可选能力，因此必须同时定义“有 tooling”和“无 tooling”的路径。
 - 旧 `ms-failure-analyze` 与 `pta-failure-analyze` 仅作为迁移来源，不再作为对外入口规范。
+</proposed_plan>
