@@ -229,3 +229,31 @@ index 4b03b812..58f5cfb0 100644
  
  def gen_op_api(
 ```
+
+---
+
+## Response to Reviewer
+
+Hi reviewer, thanks for the feedback. I've replaced the hardcoded string-replacement hack with a generic `post_exec` hook in the code generator. Here's the new approach:
+
+### Problem with the Previous Implementation (Acknowledged)
+- Hardcoding `if name == 'native_batch_norm'` in `struct_codegen.py` violates the generic design principle of the generator.
+- `func_body.replace()` depends on exact generated text (e.g., `std::make_tuple(std::move(out0), ...)`), making it brittle if the template changes.
+
+### New Approach
+1. **`torchnpugen/struct/model.py`**: Added a `post_exec: str` field to `StructInfo`, parsed from a new optional `post_exec` key in the `gen_opapi` YAML section.
+2. **`torchnpugen/struct/struct_codegen.py`**: Added a `${post_exec}` placeholder to the `ACLNN_FUNCTIONS_DEFINITION` template (after `EXEC_NPU_CMD`, before `infer_name`). The generator is now completely operator-agnostic.
+3. **`op_plugin/config/op_plugin_functions.yaml`**: The `native_batch_norm` and `native_batch_norm.out` entries now declare their post-processing inline:
+   ```yaml
+   post_exec: |
+     if (training) {
+         out2 = at::reciprocal(at::sqrt(out2 + eps));
+     }
+   ```
+
+### Why This Is Better
+- **No hardcoded operator names** in the generator — any op can inject post-processing by adding `post_exec` to its YAML config.
+- **No fragile string replacement** — the C++ snippet is placed via a template placeholder, so it works regardless of how return statements are formatted.
+- The generated `StructKernelNpuOpApi.cpp` is semantically identical to before, but now produced through a maintainable, generic mechanism.
+
+The backward (`acl_op` and manual `op_api`) and test changes are unchanged from the previous revision. Please take another look.
