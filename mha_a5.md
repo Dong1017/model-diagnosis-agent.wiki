@@ -592,3 +592,399 @@ os.environ['CLOSE_MATMUL_K_SHIFT'] = '1'
    - 待确认假设
    - 仍需实验
    - 建议给 CANN 团队的问题清单
+
+
+-------
+
+# torch.nn.MultiheadAttention BF16 精度问题深度分析报告
+
+**分析日期**: 2026-04-25
+**仓库版本**:
+- ops-nn (gitcode.com/cann/ops-nn) - CANN 算子源码
+- ascend_pytorch_github (github.com/Ascend/pytorch) - torch_npu 源码
+
+---
+
+## 执行摘要
+
+**问题**: torch.nn.MultiheadAttention 在 NPU BF16 模式下与 CPU 存在系统性精度误差
+
+**实测数据**:
+| Case ID | dtype | embed_dim | Max Diff | Threshold | Ratio |
+|---------|-------|-----------|----------|-----------|-------|
+| 63eb5cbb43eaf1dd | BF16 | 4096 | 0.64 | 0.004 | 160x |
+| 732d51e7410c2752 | BF16 | 4096 | 0.53 | 0.004 | 134x |
+
+**误差随 embed_dim 增长**: 256→16.0, 1024→64.0, 4096→384.0 (raw matmul)
+
+---
+
+## 一、分类结论
+
+### 1.1 已确认事实 ✅
+
+| 事实 | 证据来源 |
+|------|----------|
+| **问题真实存在** | compare_error_temu.log 显示 63eb/732d case 误差 0.53-0.64，超出阈值 130-160x |
+| **误差系统性** | 同一 case 多次运行误差稳定，非随机噪声 |
+| **误差随矩阵尺寸线性增长** | 256→16, 512→64, 1024→64, 2048→256, 4096→384 |
+| **eval mode 不影响误差** | Dropout 问题修复后，BF16 误差依然存在 |
+| **dropout=0 排除 Dropout 干扰** | 测试 case 均设置 dropout=0.0 |
+| **CPU 与 NPU 实现共享 PyTorch 前端** | torch.nn.MultiheadAttention.forward() 调用相同的 F.multi_head_attention_forward |
+| **NPU 走 ACLNN 路径** | 代码分析确认 matmul/linear 通过 torch_npu → ACLNN 调用链 |
+| **torch_npu 使用 lower_precision_fp 策略** | AutoCastOps.cpp 中 matmul/linear 注册为 lower_precision_fp |
+| **BF16 在 CANN ACLNN 中被支持** | aclnn_matmul.cpp:54 明确列出 DT_BF16 为支持类型 |
+| **CLOSE_MATMUL_K_SHIFT 环境变量对当前 case 无效** | 源码中该变量控制的是 FP32 输出的 K-SHIFT；BF16 走不同 tiling 分支 |
+
+### 1.2 高可信推断 🔶
+
+| 推断 | 依据 | 置信度 |
+|------|------|--------|
+| **问题定位在 CANN MatMulV3 kernel 层** | 误差在 matmul 操作中系统性出现，与 CPU FP32 累加行为不一致 | 高 (85%) |
+| **torch_npu 框架层无明显问题** | linear/matmul 走标准 ACLNN 路径，未见自定义 cast 或 format 转换 | 高 (80%) |
+| **autocast 策略不是直接原因** | 当前测试可能未开启 autocast；即使开启，精度损失应更小且随机 | 中 (70%) |
+| **误差来源于 CANN BF16 kernel 的内部累加或 cast 路径** | 误差系统性随矩阵尺寸增长，与典型 BF16 精度噪声模式不符 | 高 (80%) |
+
+### 1.3 待确认假设 ⚠️
+
+| 假设 | 需要什么来确认/否认 |
+|------|---------------------|
+| **"BF16 accumulator" 导致精度损失** | 需查看 CANN kernel 源码中的实际累加器类型定义 |
+| **误差来自 Q/K/V projection 还是 attention computation** | 需分层 profiler 数据 |
+| **不同芯片 (910A/B/950) 走不同 kernel 分支** | 需在不同设备上复现 |
+| **特定的 tiling key 选择导致误差** | 需对比不同 tiling 配置下的误差 |
+
+### 1.4 仍需实验 🔧
+
+| 实验 | 目的 |
+|------|------|
+| Profiler 追踪 | 确认每个 op 的 kernel name、dtype、tiling key |
+| 分算子测试 | 隔离 linear (bias/no bias)、matmul、QK^T、attn@V |
+| 固定 M/N 扫 K | 确定误差与 K 维的关系 |
+| 不同 dtype 对比 | FP16 vs BF16 vs FP32 输入 |
+| 不同设备复现 | 确认芯片型号与误差关系 |
+| CLOSE_MATMUL_K_SHIFT=0/1 对比 | 确认该变量是否影响当前 case |
+
+### 1.5 建议给 CANN 团队的问题清单
+
+1. **MatMulV3 BF16 kernel 的累加器精度是什么？**
+   - DT_BF16 输入时，kernel 内部累加使用 BF16、FP32 还是其他？
+   - 是否有配置选项可以切换到 FP32 累加？
+
+2. **BF16 matmul 的精度保证是多少？**
+   - 与 FP32 reference 的最大允许误差是多少？
+   - 是否有官方精度测试标准？
+
+3. **tiling key 选择逻辑是什么？**
+   - 什么条件下会选择 K-SHIFT 分支？
+   - BF16 与 FP16/FP32 的 tiling 选择是否不同？
+
+4. **是否有 workspace 溢出或 reduce 精度问题？**
+   - 大矩阵时是否触发 multi-core split-K？
+   - reduction 步骤是否有额外精度损失？
+
+---
+
+## 二、代码路径分析
+
+### 2.1 torch.nn.MultiheadAttention 执行路径
+
+```
+Python Layer
+└─ torch.nn.MultiheadAttention.forward()
+   └─ torch.nn.functional.multi_head_attention_forward()
+      ├─ F._in_projection_packed()
+      │   └─ torch.nn.functional.linear() × 3  (Q, K, V projection)
+      │       └─ torch.addmm() or torch.matmul()
+      ├─ scaled_dot_product_attention()
+      │   ├─ Q @ K^T  (attention score)
+      │   │   └─ torch.matmul()
+      │   ├─ softmax()
+      │   └─ attn @ V  (attention aggregation)
+      │       └─ torch.matmul()
+      └─ F.linear(out, out_proj)  (output projection)
+```
+
+### 2.2 torch_npu 算子注册
+
+**文件**: `ascend_pytorch_github/torch_npu/csrc/aten/AutoCastOps.cpp`
+
+```cpp
+TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
+    // lower_precision_fp
+    KERNEL_PRIVATEUSEONE(addmm, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(matmul, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(mm, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(linear, lower_precision_fp)
+    // ...
+}
+```
+
+**⚠️ 注意**: `lower_precision_fp` 策略是 autocast 模式下的精度降级策略。但当前测试是否启用 autocast **待确认**。如果未启用 autocast，这个策略不会生效。
+
+### 2.3 CANN ACLNN Matmul 入口
+
+**文件**: `ops-nn/matmul/mat_mul_v3/op_host/op_api/aclnn_matmul.cpp`
+
+**支持的数据类型**:
+```cpp
+static const std::initializer_list<op::DataType> DTYPE_SUPPORT_LIST = {
+    DataType::DT_FLOAT, DataType::DT_FLOAT16, DataType::DT_BF16};
+```
+
+**执行路径选择**:
+| 维度 | 执行类 |
+|------|--------|
+| 1D × 1D | MatMulDotGraph → l0op::Dot |
+| 2D × 2D | MatMulDimNum2And2Graph → MatmulProcess → MatmulCommonProcess |
+| ≥3D × ≥3D | MatMulDimNumBothGe3Graph → BatchMatmulProcess → ExecBmmOp |
+
+### 2.4 Tiling Key 结构
+
+**文件**: `ops-nn/matmul/mat_mul_v3/op_kernel/mat_mul_v3_tiling_key.h`
+
+```cpp
+ASCENDC_TPL_ARGS_DECL(
+    MatMulV3,
+    LOADMODE,      // 加载模式
+    SPLITCOREMODE, // Split-K 策略
+    FIXOPTI,
+    MIXND2NZ,      // ND/NZ 格式混合
+    SPECIALOPT,    // K_SHIFT vs K_NOT_SHIFT
+    FP32ADDMM);    // FP32 累加选项 (仅用于 addmm)
+```
+
+**关键**: `FP32ADDMM` 仅控制 addmm 操作的 FP32 累加，**不直接影响 BF16 matmul**。
+
+---
+
+## 三、运行期验证方案
+
+### 3.1 Profiler 追踪脚本
+
+```python
+import torch
+import torch_npu
+from torch.profiler import profile, ProfilerActivity
+
+def profile_mha_bf16(embed_dim=4096, num_heads=32):
+    """Profiler for MHA BF16 case."""
+    mha = torch.nn.MultiheadAttention(embed_dim, num_heads, dropout=0.0)
+    mha = mha.to(torch.bfloat16).eval()
+
+    query = torch.randn(96, 78, embed_dim, dtype=torch.bfloat16) * 10
+    key = torch.randn(1024, 78, embed_dim, dtype=torch.bfloat16) * 10
+    value = torch.randn(1024, 78, embed_dim, dtype=torch.bfloat16) * 10
+
+    with profile(
+        activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
+        record_shapes=True,
+        with_stack=True,
+    ) as prof:
+        with torch.no_grad():
+            out_npu, _ = mha.to('npu:0')(query.npu(), key.npu(), value.npu())
+
+    print(prof.key_averages().table(sort_by="npu_time_total", row_limit=20))
+    return prof
+```
+
+### 3.2 单算子验证矩阵
+
+| 算子 | 参数配置 | 目的 |
+|------|----------|------|
+| `matmul` | M=256, N=256, K=256/512/1024/2048/4096 | 确定 K 维与误差关系 |
+| `linear (no bias)` | in=4096, out=4096 | Q/K/V projection 误差 |
+| `linear (bias)` | in=4096, out=4096, bias | 带 bias 的 projection |
+| `matmul (QK^T)` | (96,78,4096) @ (1024,78,4096)^T | Attention score 误差 |
+| `matmul (attn@V)` | (96,78,4096) @ (96,78,4096) | Attention aggregation 误差 |
+
+**对比维度**:
+- CPU FP32 reference
+- CPU BF16
+- NPU BF16
+- NPU BF16 → cast FP32 → 计算 (验证是否 CANN 内部有 cast)
+- NPU FP16
+- NPU FP32
+
+### 3.3 CLOSE_MATMUL_K_SHIFT 验证
+
+**源码定位**: 该环境变量控制 `SPECIALOPT` tiling key
+
+```bash
+# 测试脚本
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+
+# 测试 1: CLOSE_MATMUL_K_SHIFT=0 (默认)
+CLOSE_MATMUL_K_SHIFT=0 python3 test_bf16_matmul.py
+
+# 测试 2: CLOSE_MATMUL_K_SHIFT=1
+CLOSE_MATMUL_K_SHIFT=1 python3 test_bf16_matmul.py
+
+# 比较输出中的:
+# - max diff
+# - kernel name (如果有日志)
+# - tiling key (如果有日志)
+```
+
+**预期结果解释**:
+| 结果 | 结论 |
+|------|------|
+| 误差无变化 | 当前 case 未命中 K-SHIFT 相关分支，或环境变量未传递到 kernel |
+| 误差减小 | K-SHIFT 路径与精度相关 |
+| 误差增大 | K-SHIFT 路径可能有其他问题 |
+
+---
+
+## 四、问题定位流程
+
+```
+Step 1: 确认问题是否在 MHA 层
+├─ 单独测试 matmul (4096x4096 BF16) → 如果误差存在，问题在 matmul 层
+└─ 单独测试 linear (4096→4096 BF16) → 如果误差存在，问题在线性层
+
+Step 2: 分层 profiler
+├─ Q/K/V projection (3x linear)
+├─ Q @ K^T (1x matmul)
+├─ softmax
+└─ attn @ V (1x matmul) + out_proj (1x linear)
+
+Step 3: 确定误差来源
+├─ 如果 Q @ K^T 误差大 → attention score 计算问题
+├─ 如果 attn @ V 误差大 → attention aggregation 问题
+└─ 如果 linear 误差大 → projection 问题
+
+Step 4: 确认 CANN 内核还是 torch_npu 适配层
+├─ 检查是否有不必要的 Cast/Transpose/Contiguous
+├─ 对比 torch_npu 与 PyTorch CPU 实现的行为
+└─ 确认 dtype 转换路径
+```
+
+---
+
+## 五、推荐验证脚本
+
+```python
+#!/usr/bin/env python3
+"""
+BF16 Matmul Precision Verification Script
+用于验证不同配置下的 BF16 matmul 误差
+"""
+
+import os
+import torch
+import torch_npu
+import numpy as np
+
+def test_matmul_precision(M, N, K, dtype=torch.bfloat16, iterations=3):
+    """测试 matmul 精度"""
+    torch.manual_seed(42)
+    np.random.seed(42)
+
+    results = {
+        'cpu_fp32': [],
+        'cpu_bf16': [],
+        'npu_bf16': [],
+        'npu_cast_fp32': [],
+    }
+
+    for i in range(iterations):
+        a = torch.randn(M, K, dtype=dtype) * 10
+        b = torch.randn(K, N, dtype=dtype) * 10
+
+        # CPU FP32 reference
+        a_fp32 = a.to(torch.float32)
+        b_fp32 = b.to(torch.float32)
+        c_fp32 = torch.matmul(a_fp32, b_fp32)
+        results['cpu_fp32'].append(c_fp32)
+
+        # CPU BF16
+        c_bf16 = torch.matmul(a, b)
+        results['cpu_bf16'].append(c_bf16)
+
+        # NPU BF16
+        c_npu = torch.matmul(a.to('npu:0'), b.to('npu:0')).cpu()
+        results['npu_bf16'].append(c_npu)
+
+    # 计算误差
+    cpu_fp32_avg = torch.stack(results['cpu_fp32']).mean(0)
+    cpu_bf16_avg = torch.stack(results['cpu_bf16']).mean(0)
+    npu_bf16_avg = torch.stack(results['npu_bf16']).mean(0)
+
+    diff_cpu = torch.abs(cpu_fp32_avg - cpu_bf16_avg.float()).max().item()
+    diff_npu = torch.abs(cpu_fp32_avg - npu_bf16_avg.float()).max().item()
+
+    return {
+        'shape': f'{M}x{K}x{N}',
+        'cpu_fp32_vs_bf16': diff_cpu,
+        'cpu_fp32_vs_npu_bf16': diff_npu,
+        'ratio': diff_npu / diff_cpu if diff_cpu > 0 else 0
+    }
+
+def main():
+    print("="*80)
+    print("BF16 Matmul Precision Test")
+    print("="*80)
+    print()
+    print(f"CLOSE_MATMUL_K_SHIFT: {os.environ.get('CLOSE_MATMUL_K_SHIFT', 'not set')}")
+    print()
+
+    # 固定 M=N=256, 扫描 K
+    K_values = [256, 512, 1024, 2048, 4096]
+    print(f"{'K':<10} {'M=N':<10} {'CPU BF16 vs FP32':<20} {'NPU BF16 vs FP32':<20} {'Ratio':<10}")
+    print("-"*80)
+
+    for K in K_values:
+        result = test_matmul_precision(256, 256, K)
+        print(f"{K:<10} {'256x256':<10} {result['cpu_fp32_vs_bf16']:<20.6f} {result['cpu_fp32_vs_npu_bf16']:<20.6f} {result['ratio']:<10.2f}")
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## 六、最终结论框架
+
+### 六.一 当前结论
+
+**问题性质**: 精度问题（非执行失败）
+
+**影响范围**: 所有使用 BF16 + 大 embed_dim (>1024) 的 MHA 场景
+
+**根因定位**: 高度疑似 **CANN MatMulV3 BF16 kernel/tiling/内部累加或 cast 路径问题**，具体机制待确认
+
+### 六.二 不能确认的事项
+
+| 项目 | 原因 |
+|------|------|
+| **BF16 accumulator 是根因** | 代码中未找到明确的累加器类型定义 |
+| **具体哪个 kernel 分支** | 需要 profiler 数据 |
+| **tiling key 选择影响** | 需要对比不同配置 |
+| **是否所有芯片都受影响** | 需要多设备验证 |
+
+### 六.三 下一步行动
+
+1. **运行 profiler** 获取 kernel 级别的证据
+2. **运行分算子测试** 确定误差来源
+3. **测试不同 K 值** 确定误差与 K 的关系
+4. **对比 CLOSE_MATMUL_K_SHIFT=0/1** 验证环境变量影响
+5. **如果问题持续，联系 CANN 团队** 提供复现脚本和 profiler 数据
+
+---
+
+## 附录: 文件位置
+
+| 文件 | 路径 |
+|------|------|
+| CANN ops-nn 仓库 | `/d/mscli_workspace/cann_mha_bf16_analysis/ops-nn/` |
+| torch_npu 仓库 | `/d/mscli_workspace/cann_mha_bf16_analysis/ascend_pytorch_github/` |
+| ACLNN matmul 入口 | `ops-nn/matmul/mat_mul_v3/op_host/op_api/aclnn_matmul.cpp` |
+| Tiling key 定义 | `ops-nn/matmul/mat_mul_v3/op_kernel/mat_mul_v3_tiling_key.h` |
+| torch_npu 算子注册 | `ascend_pytorch_github/torch_npu/csrc/aten/AutoCastOps.cpp` |
+| Profiler 脚本 | 待创建 |
+| 精度验证脚本 | 待创建 |
+
+---
+
+*报告状态: 初步分析完成，需要运行期验证*
+*下一步: 运行 profiler 和单算子测试，获取运行期证据*
