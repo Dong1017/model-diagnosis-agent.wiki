@@ -551,3 +551,44 @@ os.environ['CLOSE_MATMUL_K_SHIFT'] = '1'
 ---
 
 *报告状态: 初步分析完成，需要进一步验证假设*
+
+
+--------
+
+继续分析这份初步报告，但不要重复做代码 grep。下一步目标是把“代码推断”升级为“运行期证据 + 源码定位”。
+
+请完成以下任务：
+
+1. 修正报告结论
+   - 不要把 “BF16 accumulator” 写成已确认根因。
+   - 统一改成：“高度疑似 CANN MatMulV3 BF16 kernel/tiling/内部累加或 cast 路径问题，accumulator type 待确认”。
+
+2. 补充 torch_npu 路径确认
+   - 确认当前测试是否开启 autocast。
+   - 如果未开启 autocast，AutoCastOps.cpp 的 lower_precision_fp 只能作为旁证，不作为直接根因。
+   - 确认 linear 在当前 shape/bias 下实际走 aclnnLinear、addmm，还是 matmul+bias。
+
+3. 补充 profiler 证据
+   - 对两个 BF16 MHA case 跑 profiler。
+   - 输出每个关键节点的 op name、kernel name、input dtype、output dtype、workspace、tiling key。
+   - 特别关注 Q/K/V projection、QK^T、attn@V、out projection。
+   - 检查是否有 Cast、Transpose、Contiguous、FormatCast 插入。
+
+4. 补充单算子验证
+   - 分别测试 matmul、linear without bias、linear with bias、QK^T、attn@V。
+   - 固定 M/N 扫 K：256、512、1024、2048、4096、8192。
+   - 输出 CPU FP32 reference、CPU BF16、NPU BF16、NPU BF16 输入但 cast FP32 后计算、NPU FP16、NPU FP32 的误差表。
+
+5. 补充 CLOSE_MATMUL_K_SHIFT 验证
+   - 在源码中定位环境变量读取位置。
+   - 确认它影响哪个 tiling key 或 kernel 分支。
+   - 分别在 CLOSE_MATMUL_K_SHIFT=0/1 下跑同一 BF16 matmul case。
+   - 比较误差、kernel name、tiling key 是否变化。
+   - 如果无变化，只能结论为“该环境变量未覆盖当前 BF16 路径或当前 case 未命中相关分支”，不要写成“已确认 CANN 内核层问题”。
+
+6. 最终输出格式
+   - 已确认事实
+   - 高可信推断
+   - 待确认假设
+   - 仍需实验
+   - 建议给 CANN 团队的问题清单
