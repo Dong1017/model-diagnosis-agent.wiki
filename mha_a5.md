@@ -294,3 +294,260 @@ cd cann_mha_bf16_analysis
 git clone https://gitcode.com/cann/ops-nn.git
 git clone https://github.com/Ascend/pytorch.git ascend_pytorch_github || true
 git clone https://gitee.com/ascend/pytorch.git ascend_pytorch_gitee || true
+
+--------
+
+# torch.nn.MultiheadAttention BF16 精度问题代码分析报告
+
+**分析日期**: 2026-04-25
+**仓库版本**: ops-nn (gitcode.com/cann/ops-nn), ascend_pytorch_github
+
+---
+
+## 1. 背景与问题
+
+本次分析旨在深入理解 `torch.nn.MultiheadAttention` 在 NPU BF16 场景下与 CPU 精度不一致的根本原因。
+
+**已知现象**:
+- Case 63eb5cbb43eaf1dd: 最大误差 0.64，阈值 0.004，超出 160x
+- Case 732d51e7410c2752: 最大误差 0.53，阈值 0.004，超出 134x
+- 误差随 embed_dim 线性增长（4096 > 1024 > 256）
+
+**初步假设（待验证）**:
+- CANN BF16 matmul 使用 BF16 累加器而非 FP32
+
+---
+
+## 2. 代码路径追踪
+
+### 2.1 torch.nn.MultiheadAttention 调用链
+
+```
+torch.nn.MultiheadAttention.forward()
+  ├─► F._in_projection_packed()
+  │     ├─► Q = linear(q)  → torch_npu.npu_linear 或 addmm
+  │     ├─► K = linear(k)  → torch_npu.npu_linear 或 addmm
+  │     └─► V = linear(v)  → torch_npu.npu_linear 或 addmm
+  │
+  ├─► scaled_dot_product_attention()
+  │     └─► torch.matmul(q, k.transpose(-2, -1))  → ACLNN matmul
+  │
+  └─► F.linear(out, out_proj)
+```
+
+### 2.2 torch_npu 算子注册 (AutoCastOps.cpp)
+
+关键发现：`matmul`、`linear`、`addmm` 在 NPU 上使用 `lower_precision_fp` 自动类型转换策略：
+
+```cpp
+// lower_precision_fp
+KERNEL_PRIVATEUSEONE(addmm, lower_precision_fp)
+KERNEL_PRIVATEUSEONE(matmul, lower_precision_fp)
+KERNEL_PRIVATEUSEONE(mm, lower_precision_fp)
+KERNEL_PRIVATEUSEONE(linear, lower_precision_fp)
+```
+
+这意味着在 autocast 模式下，这些操作可能被降级到较低精度执行。
+
+---
+
+## 3. CANN ACLNN Matmul 实现分析
+
+### 3.1 入口点: aclnn_matmul.cpp
+
+**文件**: `ops-nn/matmul/mat_mul_v3/op_host/op_api/aclnn_matmul.cpp`
+
+**支持的数据类型** (第54行):
+```cpp
+static const std::initializer_list<op::DataType> DTYPE_SUPPORT_LIST = {
+    DataType::DT_FLOAT, DataType::DT_FLOAT16, DataType::DT_BF16};
+```
+
+**BF16 架构检查** (第65-69行):
+```cpp
+static inline bool CheckNpuArchIsSupportBf16(void)
+{
+    auto npuArch = op::GetCurrentPlatformInfo().GetCurNpuArch();
+    return (npuArch == NpuArch::DAV_2201) || (npuArch == NpuArch::DAV_3510);
+}
+```
+
+### 3.2 执行路径选择
+
+根据输入维度选择不同的执行路径：
+
+| 维度组合 | 执行类 |
+|---------|--------|
+| 1D x 1D | `MatMulDotGraph` - 使用 Level0 Dot |
+| 2D x 1D | `MatMulDimNum2And1Graph` |
+| 1D x 2D | `MatMulDimNum1And2Graph` |
+| 2D x 2D | `MatMulDimNum2And2Graph` - 直接 Matmul |
+| MxN x * | `MatMulDimNumMatAGe3Graph` - BatchMatmul |
+| * x MxN | `MatMulDimNumMatBGe3Graph` - BatchMatmul |
+| MxN x MxN | `MatMulDimNumBothGe3Graph` - BatchMatmul |
+
+### 3.3 Dot Product 类型提升 (第588-593行)
+
+```cpp
+aclnnStatus MatMulDotGraph::PreProcess() override{
+    // ...
+    // 提升精度
+    auto promoteType = op::PromoteType(self->GetDataType(), mat2->GetDataType());
+    self = l0op::Cast(self, promoteType, executor);
+    mat2 = l0op::Cast(mat2, promoteType, executor);
+    // ...
+};
+```
+
+**观察**: Dot product 路径会进行类型提升，但普通 matmul 路径可能不会。
+
+---
+
+## 4. Matmul V3 Kernel 分析
+
+### 4.1 Tiling Key 定义 (mat_mul_v3_tiling_key.h)
+
+```cpp
+ASCENDC_TPL_ARGS_DECL(
+    MatMulV3,
+    ASCENDC_TPL_UINT_DECL(LOADMODE, ...),        // 加载模式
+    ASCENDC_TPL_UINT_DECL(SPLITCOREMODE, ...),   // Split-K 策略
+    ASCENDC_TPL_UINT_DECL(FIXOPTI, ...),
+    ASCENDC_TPL_UINT_DECL(MIXND2NZ, ...),        // ND/NZ 格式混合
+    ASCENDC_TPL_UINT_DECL(SPECIALOPT, ...),      // K_SHIFT vs K_NOT_SHIFT
+    ASCENDC_TPL_UINT_DECL(FP32ADDMM, ...));      // FP32 累加选项
+```
+
+**关键参数**:
+- `SPECIALOPT`: K_SHIFT (0) vs K_NOT_SHIFT (1) - 控制 K 维移位
+- `FP32ADDMM`: FP32 累加器开关 - **仅用于 addmm 操作**
+
+### 4.2 默认 DTYPE 定义 (mat_mul_v3.cpp, 第38-40行)
+
+```cpp
+#ifndef DTYPE_BIAS
+#define DTYPE_BIAS half   // 默认 bias 类型为 FP16
+#endif
+```
+
+**问题**: 代码中使用 `half` (FP16) 作为默认 bias 类型，但这与 BF16 是不同的格式。
+
+### 4.3 K-Shift 环境变量
+
+**相关定义**:
+```cpp
+#define MAT_MUL_V3_K_NOT_SHIFT 0
+#define MAT_MUL_V3_K_SHIFT 1
+```
+
+`CLOSE_MATMUL_K_SHIFT=1` 理论上应该启用 K_SHIFT 模式，但从 tiling_key.h 的条件编译来看，这主要影响 `ORIG_DTYPE_C == DT_FLOAT` 的情况。
+
+---
+
+## 5. 待确认问题
+
+### 5.1 BF16 累加器 vs FP32 累加器
+
+**现状**:
+- 代码中未找到明确的 `DTYPE_BF16` 累加器类型定义
+- tiling key 选择主要基于 shape 和 format，而非 dtype
+- 无法从代码层面确认 BF16 matmul 是否使用 BF16 或 FP32 累加
+
+**需要验证**:
+1. CANN 内核实际使用的累加器精度
+2. 不同芯片（910A/B、950）是否有不同的行为
+
+### 5.2 CLOSE_MATMUL_K_SHIFT 的实际覆盖范围
+
+**代码分析**:
+- `CLOSE_MATMUL_K_SHIFT=1` 主要影响 `FP32` 输出的 K-SHIFT 策略
+- 对于 `BF16` 类型的 matmul，tiling key 选择可能走不同的分支
+- **假设**: CLOSE_MATMUL_K_SHIFT 对 BF16 matmul 无效，因为 BF16 走的是不同的 tiling 分支
+
+**需要验证**:
+1. BF16 场景下 K_SHIFT 是否被启用
+2. 环境变量是否正确传递到 kernel
+
+### 5.3 torch_npu vs CANN 边界
+
+**torch_npu 层**:
+- AutoCastOps.cpp 将 matmul/linear 标记为 `lower_precision_fp`
+- 未找到 torch_npu 自己的 matmul 实现（使用 PyTorch 默认）
+
+**CANN 层**:
+- ACLNN 接收原始 dtype 的 tensor
+- 类型转换主要发生在 PreProcess 阶段（如 MatMulDotGraph）
+
+---
+
+## 6. 假设验证建议
+
+### 6.1 确认累加器精度
+
+需要通过以下方式确认 CANN BF16 matmul 的实际累加精度：
+
+```python
+# 测试: 如果使用 FP32 累加器，误差应该更小
+# 选项 1: 查看 CANN 文档或联系 CANN 团队
+# 选项 2: 设计实验对比不同 dtype 的误差
+# 选项 3: 检查 CANN kernel 源码中是否有累加器类型配置
+```
+
+### 6.2 确认 CLOSE_MATMUL_K_SHIFT 覆盖范围
+
+```python
+# 实验设计:
+import os
+os.environ['CLOSE_MATMUL_K_SHIFT'] = '1'
+# 运行 BF16 matmul 测试，观察误差是否变化
+```
+
+### 6.3 确认 torch_npu 层是否存在问题
+
+需要检查：
+1. BF16 tensor 在传递给 CANN 之前是否发生 format 转换
+2. autocast 的 `lower_precision_fp` 策略如何影响 BF16 计算
+
+---
+
+## 7. 初步结论
+
+| 问题 | 结论 |
+|------|------|
+| **matmul 是否走 aclnnMatmul** | ✅ 是，通过 ACLNN API 调用链 |
+| **linear 是否走 aclnnLinear** | ✅ 是，类似路径 |
+| **BF16 输入是否发生 cast/convert** | ⚠️ 可能，autocast 策略有影响 |
+| **BF16 累加器 vs FP32 累加器** | ❓ **待确认** - 代码中未找到明确证据 |
+| **CLOSE_MATMUL_K_SHIFT 对 BF16 有效** | ⚠️ 可能无效，走不同 tiling 分支 |
+| **根因是否是 "BF16 accumulator"** | ⚠️ **待确认** - 目前只是假设 |
+
+---
+
+## 8. 下一步行动
+
+1. **深入分析 CANN kernel 源码**:
+   - 检查 `mat_mul_base_kernel.h` 中的累加器类型
+   - 确认 BF16 计算是否使用 FP32 中间结果
+
+2. **环境变量实验**:
+   - 在不同 CLOSE_MATMUL_K_SHIFT 设置下运行 BF16 matmul
+   - 对比误差变化
+
+3. **联系 CANN 团队**:
+   - 确认 BF16 matmul 的累加器精度配置选项
+   - 询问是否有 FP32 累加器支持
+
+---
+
+## 附录: 关键文件清单
+
+| 文件 | 路径 | 关键内容 |
+|------|------|----------|
+| AutoCastOps.cpp | ascend_pytorch_github/torch_npu/csrc/aten/ | lower_precision_fp 策略 |
+| aclnn_matmul.cpp | ops-nn/matmul/mat_mul_v3/op_host/op_api/ | ACLNN 入口，BF16 支持检查 |
+| mat_mul_v3_tiling_key.h | ops-nn/matmul/mat_mul_v3/op_kernel/ | tiling key 定义 |
+| mat_mul_v3.cpp | ops-nn/matmul/mat_mul_v3/op_kernel/ | kernel 默认类型 |
+
+---
+
+*报告状态: 初步分析完成，需要进一步验证假设*
