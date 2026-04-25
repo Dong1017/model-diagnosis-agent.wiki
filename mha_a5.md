@@ -988,3 +988,42 @@ if __name__ == "__main__":
 
 *报告状态: 初步分析完成，需要运行期验证*
 *下一步: 运行 profiler 和单算子测试，获取运行期证据*
+
+
+---------
+
+基于当前报告继续推进，不要再泛泛搜索源码。目标是把“高度疑似”推进为“运行期确认”。
+
+请完成以下任务：
+
+1. 修正报告中的强结论
+   - 将“ NPU 走 ACLNN 路径”改为“预期/高度疑似走 ACLNN，实际 op/kernel 需 profiler 确认”。
+   - 将“CLOSE_MATMUL_K_SHIFT 对当前 case 无效”从已确认事实移到待验证项。
+   - 将“torch_npu 框架层无明显问题”改为“暂未发现直接根因，仍需 profiler 排除 cast/format/fallback”。
+
+2. 运行 profiler
+   - 针对 63eb5cbb43eaf1dd 和 732d51e7410c2752 两个 BF16 MHA case。
+   - 输出 Q/K/V projection、QK^T、softmax、attn@V、out_proj 的 op name、kernel name、shape、dtype、NPU time。
+   - 重点确认 linear 是 aclnnLinear、addmm 还是 matmul+bias。
+   - 检查是否存在 Cast、Transpose、Contiguous、FormatCast、Fallback。
+
+3. 运行单算子验证
+   - matmul：固定 M=N=256，K=256/512/1024/2048/4096/8192。
+   - linear no bias：in=4096, out=4096。
+   - linear with bias：in=4096, out=4096。
+   - QK^T：按 MHA 实际 shape 构造。
+   - attn@V：按 MHA 实际 shape 构造。
+   - 每组输出 CPU FP32 reference、CPU BF16、NPU BF16、NPU cast FP32、NPU FP16、NPU FP32 的 max diff。
+
+4. 验证 CLOSE_MATMUL_K_SHIFT
+   - 分别设置 CLOSE_MATMUL_K_SHIFT=0/1。
+   - 对同一 BF16 matmul case 比较 max diff。
+   - 如果 profiler 能拿到 kernel/tiling key，也比较 kernel name 和 tiling key。
+   - 结论只能写：
+     a. 误差变化 → K_SHIFT 与精度相关；
+     b. 误差不变 → 当前 case 未命中该分支或该变量未覆盖当前 BF16 路径；
+     不能直接写“确认 CANN 内核问题”。
+
+5. 输出最终报告
+   - 按“已确认事实 / 高可信推断 / 待确认假设 / 实验结果 / 给 CANN 团队的问题清单”组织。
+   - 不要把 BF16 accumulator 写成已确认根因，除非 profiler 或源码明确证明 accumulator type。
