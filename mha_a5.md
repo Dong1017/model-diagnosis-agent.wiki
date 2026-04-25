@@ -247,3 +247,50 @@ base_pass_compare_inconsistent: 0
 |------|---------|
 | `torch.nn.MultiheadAttention` (BF16, embed_dim≥1024) | CPU vs NPU 精度验证失败 |
 | 大模型推理（LLM/ViT 等） | BF16 量化模型的精度损失 |
+
+
+--------
+
+任务：分析 torch.nn.MultiheadAttention 在 NPU BF16 场景下与 CPU 精度不一致的问题，重点确认 aclnnMatmul/aclnnLinear 在不同芯片上的 BF16 计算路径、累加精度、tiling 和 kernel 分支。
+
+背景：
+当前报告显示 torch.nn.MultiheadAttention 存在两类问题：
+1. FP32 + dropout=0.1 case 是测试框架未切 eval 导致的 Dropout 非确定性问题，已可通过 eval mode 修复。
+2. BF16 + dropout=0 case 仍存在系统性误差，case 63eb5cbb43eaf1dd 最大误差 0.64、case 732d51e7410c2752 最大误差 0.53，阈值均为 0.004，超出 134x/161x。
+报告推断问题在 CANN BF16 matmul/linear 路径，但“BF16 累加器导致”目前只能作为待验证假设，不能直接写死为已确认根因。
+
+需要分析的代码仓：
+
+主仓 1：CANN 算子源码
+- 仓库：https://gitcode.com/cann/ops-nn
+- 重点目录：https://gitcode.com/cann/ops-nn/tree/9.0.0-beta.2/matmul
+- 重点看 matmul、mat_mul_v3、batch_mat_mul_v3、op_host、op_kernel、tiling 相关代码。
+
+主仓 2：torch_npu / Ascend PyTorch
+- GitHub：https://github.com/Ascend/pytorch
+- Gitee：https://gitee.com/ascend/pytorch
+- 重点看 torch_npu/csrc/aten/ops、torch_npu/csrc/framework、torch_npu/csrc/aten/common、torch_npu/csrc/core。
+
+目标问题：
+1. torch.nn.MultiheadAttention 中的 torch.nn.functional.linear、torch.matmul 在 NPU BF16 输入下分别映射到哪些 torch_npu 算子？
+2. torch.matmul 是否走 aclnnMatmul？torch.nn.functional.linear 是否走 aclnnLinear，还是 addmm/matmul+bias？
+3. BF16 输入在 torch_npu 层是否发生 cast、format 转换、contiguous、transpose、fallback？
+4. aclnnMatmul/aclnnLinear 在 CANN ops-nn 中的 host 入口在哪里？
+5. GetWorkspaceSize / executor 构造过程中如何根据 dtype、shape、cubeMathType、socVersion 选择实现？
+6. BF16 路径内部 compute type / accumulator type 是什么？是否存在 BF16 accumulate、FP32 accumulate、HF32、FP16 cast？
+7. 不同芯片是否通过 socVersion/platform/tiling key 走不同分支？
+8. 大 K 维累加是否触发不同 tiling、split-K、K-shift、workspace 或 reduction 策略？
+9. CLOSE_MATMUL_K_SHIFT=1 为什么对该 case 无效？这个环境变量控制的路径是否真的覆盖当前 BF16 MatMul/Linear kernel？
+10. 当前证据能否支持“CANN BF16 matmul/linear 存在系统性精度差异”？能否支持“根因就是 BF16 accumulator”？如果不能，请明确写成待确认假设。
+
+建议执行步骤：
+
+一、拉代码
+
+```bash
+mkdir -p cann_mha_bf16_analysis
+cd cann_mha_bf16_analysis
+
+git clone https://gitcode.com/cann/ops-nn.git
+git clone https://github.com/Ascend/pytorch.git ascend_pytorch_github || true
+git clone https://gitee.com/ascend/pytorch.git ascend_pytorch_gitee || true
